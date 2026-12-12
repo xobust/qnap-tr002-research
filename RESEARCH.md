@@ -1,0 +1,214 @@
+# QNAP TR-002 — firmware & protocol research
+
+Notes from reverse-engineering the QNAP TR-002 2-bay USB enclosure on macOS (Apple Silicon).
+Everything here was done **read-only** against the enclosure, except the SMART
+protocol (which writes to and restores one sector — see §4). No firmware was modified or flashed.
+
+The firmware package itself is **not** included (QNAP copyright). Download `TR-002-1.3.0.img`
+from QNAP's TR-002 download page to follow along. SMART reader: [`jmsmart.py`](jmsmart.py);
+disassembler: [`tools/dis8051.py`](tools/dis8051.py).
+
+---
+
+## 1. Hardware
+
+| Item | Value |
+|---|---|
+| USB ID | `1c04:0012` (QNAP Systems, Inc. / "TR-002"), bcdDevice 0x6110 |
+| USB front end | **JMicron JMS580** (USB 3.2 Gen 2 → SATA) — firmware `v186.01.01.00` |
+| RAID / SATA controller | **JMicron JMS562** (8051 core, SPI flash, hardware RAID0/1/JBOD, "USB 3.0 & eSATA → dual SATA") — firmware `v169.03.00.15` |
+| Data path | Mac → USB → JMS580 → SATA/eSATA → JMS562 → 2× SATA disks |
+| macOS driver stack | Apple `IOUSBMassStorageDriver` (BOT) + QNAP/JMicron kext `com.jmicron.driver.jmPeripheralDevice` 2.0.15 (`/Library/Extensions/jmPeripheralDevice.kext`), which replaces the SCSI peripheral driver for the QNAP USB IDs and provides a user client (`jmPeripheralDeviceType00UserClient`) |
+| Disks seen | one BSD disk per bay ("TR-002 DISK00", "TR-002 DISK01") in individual mode |
+| Link | The included USB-A→C cable on a USB-A port negotiates 5 Gb/s; 10 Gb/s needs a USB-C port and a ≥10 Gb/s C-C cable. |
+
+The JMS580**B** firmware in the package is for the **TR-002B** hardware revision (USB PID `0xE013`); the original TR-002 (PID `0x0012`) uses the plain JMS580 image.
+
+## 2. Firmware package (`TR-002-1.3.0.img`)
+
+A plain zip (stored, no compression):
+
+```
+JMS562-TR002_v169.003.000.015_20220107_meta.bin   262144 B  (2 identical 128 KiB copies)
+JMS580-QNAP-Release-v186.01.01.00-20210426.bin     67072 B  (TR-002,  PID 0x0012)
+JMS580B-QNAP-Release-v186.02.00.02-20241210.bin    67072 B  (TR-002B, PID 0xE013)
+TR-002_fw_update.cfg                                 287 B
+```
+
+`TR-002_fw_update.cfg`:
+```
+[Global]  VERSION=1.3.0
+[JMS562]  VERSION=v169.03.00.15  FILENAME=JMS562-TR002_v169.003.000.015_20220107_meta.bin
+[JMS580]  VERSION=v186.01.01.00  FILENAME=JMS580-QNAP-Release-v186.01.01.00-20210426.bin
+[JMS580B] VERSION=v186.02.00.02  FILENAME=JMS580B-QNAP-Release-v186.02.00.02-20241210.bin
+```
+
+### 2.1 JMS580 image layout (`0x10600` bytes)
+
+| File offset | Content |
+|---|---|
+| `0x00000–0x003FF` | Header: `01 00 15 2d 05 80 …` (JMicron default VID/PID 152d:0580), "JMicron JMS580", version bytes |
+| `0x00400–0x103FF` | **8051 code; code address 0 = file offset 0x400.** Vector table at 0x400 (`LJMP 0xA8B4` reset, interrupt vectors follow) |
+| `0x103F8–0x103FF` | 8-byte trailer: v186.01.01.00 `04 00 53 7a ab 10 35 e7`, v186.02.00.02 `7b f5 68 8f 1b f6 25 48` — presumably version/checksum, algorithm unknown (§6) |
+| `0x10400–0x105FF` | **QNAP settings block** (loaded into XRAM at `0x3900`): VID/PID (`04 1c 12 00`), flag bytes, USB string descriptors "QNAP Systems, Inc.", "TR-002", serial, SCSI inquiry strings "QNAP    TR-002", signature `"HD"` at `0x104E0`, "BC0I" at `0x104F0` |
+
+USB descriptors in the code area (file offsets; subtract 0x400 for code addresses):
+
+| File offset | Descriptor |
+|---|---|
+| `0x20CD` | UAS interface alt-setting 1 (4 endpoints, protocol 0x62), SuperSpeed variant, 77 bytes incl. companions/pipe-usage |
+| `0x211A` | UAS interface alt-setting 1, High-Speed variant, 53 bytes |
+| `0x214F`, `0x21EB` | Device descriptors |
+| `0x216B`, `0x218B` | Configuration descriptors, wTotalLength 32 — **BOT only** |
+| `0x21FD` | SuperSpeed configuration descriptor, wTotalLength 44 — **BOT only** |
+| `0x2174…0x2206` | BOT interface descriptors (alt 0, 2 endpoints, protocol 0x50) |
+
+### 2.2 JMS562 image
+
+256 KiB = two identical 128 KiB copies (likely primary + fallback). Config block at `0x400`:
+strings "RAID0 RAID1 JBOD Reserved", "JMS56X H/W RAID", "JMicron Technology Corp.", ASCII `197B0562`,
+and the little-endian request codes **`0x197B0393`** and `0x197B0001` at `0x4D4`.
+`0x197B0393` is exactly the request code smartmontools uses for its `jmb39x-q` / `jmb39x-q2` (QNAP) variants,
+which confirms the SMART protocol in §4. No readable settings table — the standby default is not visible without disassembly.
+
+## 3. QNAP External RAID Manager (macOS app, v1.3.9.1711)
+
+* `/Applications/QNAP External RAID Manager.app` (Qt) + root service
+  `/Library/QNAP/QNAP External RAID Manager/…Service.app` (launchd label `com.qnap.raidmanager`, KeepAlive).
+  GUI ↔ service talk over a Qt local socket (private protocol, not reversed).
+* Hardware access goes through `Contents/Frameworks/libjmUsbScsi.dylib` → kext user client:
+  `getDeviceList(uint64 *handles, int *n)`, `openConnection(h)` (IOServiceOpen + scalar method 0),
+  `closeConnection(h)` (scalar method 1), **`scsiCdbExecute(h, cdb, cdblen, buf, buflen, bool, dir)`**
+  (struct method 3; `dir` 1 = data-in, 2 = data-out), `ataCbExecute` (method 2, 0xDF vendor CDB — rejected
+  by this enclosure with `kIOReturnError`), plus flash/NVRAM/GPIO helpers (`jmSerialFlash*`, `jmGetNVRAM`, …).
+* **The GUI holds an exclusive user client on both disks while open** (`IOServiceOpen` → `kIOReturnExclusiveAccess`
+  for anyone else). It also polls SMART on a timer (`SmartPollingSetting`), which can wake sleeping disks.
+* **No standby/spin-down timer is exposed.** `JBODRaidMgrMan::setStandbyModeTime` / `getStandbyModeTime` /
+  `getDiskSmartInfo` are empty stubs (`mov w0,#0; ret`); the SDK's `_SetStandbyTimer` (→ `_ModifyRaidParam`)
+  has no callers. Disk sleep is therefore decided by enclosure firmware defaults and/or macOS `disksleep`.
+* The firmware updater validates images: error strings `ERROR_CHECKSUM`, `ERROR_HEADER_ID`, `ERROR_PID`,
+  `ERROR_MANUFACTURER_NAME`, `ERROR_PRODUCT_NAME`, `ERROR_CHIP_VERSION`, `ERROR_CODE_BASE`, `ERROR_BOND_FLAG`,
+  `ERROR_VERIFY`, plus a downgrade warning. The checksum algorithm lives in `QNAPRaidMgr` (not yet reversed).
+
+## 4. SMART access (working)
+
+`smartctl` can't talk to the disks on macOS (no SCSI pass-through for USB). The enclosure speaks JMicron's
+RAID-management protocol as reverse-engineered by smartmontools (`dev_jmb39x_raid.cpp`, variant **`jmb39x-q2`**,
+"QNAP TR-002", request code `0x197B0393`, identify byte `0x02`):
+
+* Requests are 512-byte sectors (XOR-scrambled with a fixed table, CRC with poly 0x04C11DB7 / init 0x52325032)
+  written to **LBA 33** of one enclosure disk; the controller answers in the same sector.
+  Session = save LBA 33 → 4 wake-up sectors → commands → restore original sector.
+* Only data-in commands: JMB identify, ATA IDENTIFY, SMART READ VALUES / THRESHOLDS (response truncated to 464 bytes).
+* One session through the first bay's disk reads **both bays** (port 0 and 1); the other disk is never written.
+* Writing via `/dev/rdiskN` fails with `EBUSY` while a filesystem (e.g. ZFS) holds the disk, so the reader uses the kext path:
+  SCSI READ(10)/WRITE(10) through `scsiCdbExecute` — no root, disk stays mounted.
+  The QNAP GUI **and** its service must be stopped (`sudo launchctl disable system/com.qnap.raidmanager`).
+* Safety: LBA 33 must be zero-filled and outside the GPT array and all partitions (a typical GPT has
+  its entry array at LBA 2–33 for 128 entries, so this only works with a smaller array, e.g. ZFS-created GPTs with 9 entries at LBA 2–4), original backed up, signals blocked until restore, sector + GPT CRCs verified after.
+* Tested repeatedly with a mounted ZFS mirror: LBA 33 restored, GPT unchanged, pool healthy.
+
+## 5. Why the TR-002 uses BOT instead of UAS
+
+macOS binds `IOUSBMassStorageDriver` to interface class 08 / subclass 06 / **protocol 0x50 (Bulk-Only)**;
+Apple's UAS driver is not loaded. The JMS580 firmware *contains* UAS descriptors but doesn't offer them.
+
+Disassembly of `JMS580-QNAP-Release-v186.01.01.00` (code base = file 0x400; addresses below are code addresses):
+
+**Configuration-descriptor builder (`0x44D0`–`0x45CB`)** copies a BOT-only configuration (selected by speed)
+into XRAM buffer `0x4ACE` via `LCALL 0x8026` (memcpy), then optionally appends the UAS alt-setting:
+
+```
+453e  JNB  0x20.2, 4544        ; flag bit 0x20.2 set      -> skip UAS
+4544  MOV  DPTR,#0x44F1
+4547  MOVX A,@DPTR
+4548  JB   ACC.6, 454e         ; settings bit 6 clear     -> skip UAS
+454e  JNB  0x21.6, 4597        ; choose SuperSpeed / High-Speed variant
+4551  R6:R7 = 0x1CCD, len 0x4D -> append SS UAS interface   (file 0x20CD)
+459d  R6:R7 = 0x1D1A, len 0x35 -> append HS UAS interface   (file 0x211A)
+```
+
+So UAS is offered only if **XRAM `0x44F1` bit 6 = 1** and **bit `0x20.2` = 0**.
+
+**Where `0x44F1` comes from (`0x21C1`–`0x21DC`):** if XRAM `0x39E0` holds `"HD"` (the QNAP settings block loaded at
+XRAM `0x3900`), copy XRAM `0x39E7` → `0x44F1` and `0x39F3` → `0x44F2`. XRAM `0x39E7` = **file offset `0x104E7`**.
+
+* `0x104E7` = **`0x00`** in both v186.01.01.00 (TR-002) and v186.02.00.02 (TR-002B) → bit 6 = 0 → **UAS off by QNAP's settings**.
+
+**Second, forced path (`0x757E`, called from `0x8E08`):** when XRAM `0x44F9` = 0 and `0x48CB` ≠ 0, copies an alternate
+record (`0x48CB` → `0x44FA`, 8 B; `0x48D3` → `0x4502`, 16 B), then:
+
+```
+75a4  MOVX A,@0x44F1 ; 75af ANL A,#0xBF ; 75b1 MOVX @0x44F1,A   -> bit 6 (UAS) cleared unconditionally
+75b5  ANL A,#0xFB                                               -> bit 2 cleared
+```
+
+`0x48CB` is never written by a direct `MOV DPTR` store — probably filled by a block read (chip NVRAM / JMS562) at runtime. Not traced further.
+
+Other bits of `0x44F1` used nearby: bit 5 → sets XRAM `0x4172` = 1; bit 1 → `SETB 0x27.0`; bit 4/2 interplay at `0x75CA`–`0x75E6`.
+Bit `0x20.2` is set/cleared at `0x7654`–`0x766A` depending on XRAM `0x4593` and the result of `LCALL 0xBE9A`; also cleared at `0x037D`, `0x5EE1`.
+
+### Conclusion
+UAS is disabled by QNAP's configuration (settings byte `0x104E7`), with an additional code path that force-clears the
+UAS bit. Likely intentional (stability with the JMS562 behind the JMS580).
+
+## 6. Known UAS issues in the JMicron family
+
+No JMS580-specific (`152d:0580`) UAS quirk was found, but sibling chips have a consistent history:
+
+| Chip | Problem | Linux fix |
+|---|---|---|
+| JMS561U (`152d:1561`) | Stalls during large copies | UAS disabled (`IGNORE_UAS` proposal) |
+| JMS567 (`152d:0578` IDs) | Failures after mounting a filesystem | `US_FL_BROKEN_FUA` |
+| JMS583 / JMS583Gen2 (`152d:0583`) | Fails REPORT SUPPORTED OPERATION CODES "like other JMS5xx" | `US_FL_NO_REPORT_OPCODES` |
+| JMS578 | TRIM broken in UAS mode | kernel bug 200679 |
+
+macOS has no user-tunable equivalent of `unusual_uas.h`.
+
+## 7. Patching to enable UAS — assessment (not done)
+
+| Step | Difficulty | Notes |
+|---|---|---|
+| Edit | Easy | `0x104E7`: `0x00` → `0x40`; optionally code `0x75AF` = file `0x79AF` (`54 BF`, `ANL A,#0xBF`) → `54 FF` |
+| Checksum | Moderate / unknown | 8-byte trailer at `0x103F8` matches none of CRC32, CRC16 (CCITT-FALSE, XMODEM, ARC, MODBUS, KERMIT), sum16/32, xor16 over the obvious ranges. The QNAP updater checks `ERROR_CHECKSUM` → algorithm is in `QNAPRaidMgr` (reversible). Unknown whether the mask-ROM bootloader also verifies. Settings-block integrity check unknown. |
+| Flash | Moderate | Via QNAP updater with a modified package (version/PID/name checks) or `libjmUsbScsi` flash calls. Unmount everything on the enclosure and keep the host awake. |
+| Recovery | Uncertain | A QNAP forum report shows a failing TR-002 enumerating as generic "JMICRON JMS580" (ROM fallback?) — but the QNAP app matches on QNAP IDs, so reflashing might need JMicron's own tool. Unverified. |
+| Payoff | Low | Two HDDs behind one SATA link gain little from UAS; the USB link speed matters more. |
+
+Recommendation: don't flash. If UAS matters, use a different enclosure. Possible next read-only step: reverse the
+checksum routine in `QNAPRaidMgr` to know whether a patched image would pass the updater.
+
+## 8. How to reproduce
+
+```sh
+# unpack (into a fresh directory)
+mkdir fw && cd fw && unzip ../TR-002-1.3.0.img
+
+# descriptor builder / UAS gate
+python3 ../tools/dis8051.py JMS580-QNAP-Release-v186.01.01.00-20210426.bin 0x400 0x44d0 0x45d0
+# settings byte loader
+python3 ../tools/dis8051.py JMS580-QNAP-Release-v186.01.01.00-20210426.bin 0x400 0x21a0 0x21f0
+# forced clear
+python3 ../tools/dis8051.py JMS580-QNAP-Release-v186.01.01.00-20210426.bin 0x400 0x757e 0x75e8
+# the UAS settings byte
+xxd -s 0x104e0 -l 0x10 JMS580-QNAP-Release-v186.01.01.00-20210426.bin
+
+# SMART (QNAP app + service must be off)
+python3 ../jmsmart.py --dry-run          # read-only checks
+python3 ../jmsmart.py diskN --ports 0,1
+```
+
+## 9. Sources
+
+* smartmontools `dev_jmb39x_raid.cpp` (7.5): https://sources.debian.org/src/smartmontools/7.5-2/dev_jmb39x_raid.cpp
+* smartctl man page (`-d jmb39x-q2` "used by QNAP TR-002"): https://man.archlinux.org/man/smartctl
+* smartmontools ticket 1674 (QNAP / JMS562): https://www.smartmontools.org/ticket/1674
+* smartmontools ticket 1314 (`jms56x`): https://www.smartmontools.org/ticket/1314
+* JMicron JMS562 product brief: https://www.jmicron.com/file/download/1036/JMS562_Product+Brief.pdf
+* QNAP TR-002 specs: https://www.qnap.com/en/product/tr-002/specs
+* QNAP community, TR-002 seen as "JMICRON JMS580": https://community.qnap.com/t/tr-002-not-recognized-after-host-reboot/5284
+* Linux: NO_REPORT_OPCODES for JMS583Gen2: https://patchwork.kernel.org/project/linux-usb/patch/20230312090745.47962-1-yaro330@gmail.com
+* Linux: BROKEN_FUA for JMS567: https://lore.kernel.org/all/15127507123740@kroah.com/T/
+* Linux: disable UAS for JMS561U: https://lore.kernel.org/all/20200125170030.25331-1-timschumi@gmx.de/
+* Kernel bug 200679, JMS578 TRIM in UAS mode: https://bugzilla.kernel.org/show_bug.cgi?id=200679
+* QNAP standby FAQ: https://www.qnap.com/en/how-to/faq/article/why-cant-my-nas-drives-enter-standby-mode

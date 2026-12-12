@@ -1,0 +1,9 @@
+# Firmware images and extracted blobs are QNAP/JMicron copyright - never commit them
+*.img
+*.bin
+*.zip
+fw/
+
+__pycache__/
+*.pyc
+.DS_Store
