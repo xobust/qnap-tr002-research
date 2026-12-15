@@ -274,7 +274,29 @@ Would `jmPeripheralDevice.kext` (needed for SMART and flash access) still attach
   Vendor CDBs go through the generic SCSITask path.
 * Not verified on hardware.
 
-## 12. Sources
+## 12. Changing the settings byte alone does NOT enable UAS
+
+Traced in v186.01.01.00 (the running bank 1; code addresses = file offset − 0x400):
+
+```
+reset 0xA8B4 → LJMP 0xC079 → LCALL 0x8DC0 (init, straight-line):
+  0x8E02  LCALL 0x1FFE   settings loader; at 0x21C1: if XRAM 0x39E0 == "HD", 0x44F1 = settings[0xE7]
+  0x8E05  LCALL 0x8C88
+  0x8E08  LCALL 0x757E   the 0x44F9/0x48CB test only gates an 8+16-byte record copy; both branches reach
+                          0x75A4 → 0x75AF ANL A,#0xBF → 0x44F1 bit 6 (UAS) cleared, unconditionally
+```
+
+* All writes to `0x44F1` in the firmware: the settings copy (0x21D4) and clears (0x75B1/0x75B4, 0x75D4, 0x75E6,
+  and 0x4A2B, an unconditional `ANL #0xBF` called from 0x0EA4 when the setup packet's bmRequestType is 0xA1, i.e. a BOT class request
+  such as Get Max LUN). **Nothing ever sets bit 6 after init**, so the descriptor builder (0x453E) never sees it.
+* Bank 0 (v186.01.00.09) has the same clear (`ANL A,#0xBF` at file 0x78A7).
+* So QNAP forces BOT **in code**, after loading the settings. That looks deliberate, not a default.
+* Enabling UAS would therefore need a **code patch** (e.g. file 0x79AF `54 BF` → `54 FF`; the 0xBF clear at
+  0x75E4 only runs if settings bit 4 is set), **plus** the settings byte (0x40), plus the 0x20.2 condition (not traced).
+  A code patch brings back the open risks: the trailer at 0x103F8 (its last 4 bytes are repeated in the 0x200 descriptor,
+  which suggests the boot ROM checks it), and how the active bank is selected.
+
+## 13. Sources
 
 * smartmontools `dev_jmb39x_raid.cpp` (7.5): https://sources.debian.org/src/smartmontools/7.5-2/dev_jmb39x_raid.cpp
 * smartctl man page (`-d jmb39x-q2` "used by QNAP TR-002"): https://man.archlinux.org/man/smartctl
