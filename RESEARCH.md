@@ -250,8 +250,11 @@ Dump of one TR-002 (PID 0x0012), taken read-only with `tools/jmflash_dump.py`:
 
 * Chip info `f4 e7 15 2d 05 80 01 00 35 38 30 31 ba 01 01 00` → "5801", **byte 6 = 0x01**, so **the QNAP updater does
   not write the settings block on this unit**. Changing the UAS byte would need a direct NVRAM write.
-* Flash capacity 0x10400. Running JMS580 firmware **v186.01.00.09** (header 0x18), older than the package's
-  v186.01.01.00. Dump your own unit before any experiment: it's the only exact backup.
+* Flash capacity 0x10400. The chip *runs* v186.01.01.00: chip-info bytes 12–15 = `ba 01 01 00`, which is what
+  QNAPRaidMgr's `_JMS5xxGetFWVer` displays. But the READ BUFFER **buffer 0** image has header **v186.01.00.09** and
+  different code. Hypothesis: A/B banks. The updater writes via WRITE BUFFER mode 0 with buffer IDs 6 and 14, and its
+  reader supports buffer 0 or 1 (`jmflash_dump.py --buffer 1`), so buffer 0 may be the inactive bank with the previous
+  firmware. Unconfirmed. Dump your own unit (both buffers) before any experiment.
 * Same UAS logic as in v186.01.01.00: gate at file 0x4944, settings copy at 0x25CD, UAS descriptors at 0x20CD/0x211A,
   force-clear path shifted by 0x108 (`0x48CB` reference at file 0x787C, `ANL A,#0xBF` at 0x78A7).
 * NVRAM 0x11000 matches the package's settings block except the serial-number string. UAS byte = 0x00.
