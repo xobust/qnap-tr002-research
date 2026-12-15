@@ -7,3 +7,6 @@ fw/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Flash dumps contain the enclosure serial number
+dumps/

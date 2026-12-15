@@ -170,7 +170,7 @@ macOS has no user-tunable equivalent of `unusual_uas.h`.
 | Step | Difficulty | Notes |
 |---|---|---|
 | Edit | Easy | `0x104E7`: `0x00` → `0x40`; optionally code `0x75AF` = file `0x79AF` (`54 BF`, `ANL A,#0xBF`) → `54 FF` |
-| Checksum | Moderate / unknown | 8-byte trailer at `0x103F8` matches none of CRC32, CRC16 (CCITT-FALSE, XMODEM, ARC, MODBUS, KERMIT), sum16/32, xor16 over the obvious ranges. The QNAP updater checks `ERROR_CHECKSUM` → algorithm is in `QNAPRaidMgr` (reversible). Unknown whether the mask-ROM bootloader also verifies. Settings-block integrity check unknown. |
+| Checksum | Not needed for the settings byte | The QNAP updater checks no checksum for the JMS580 (§10), and the settings block has none. Whether the boot ROM checks the 8-byte code trailer is still unknown; it only matters if code is patched. |
 | Flash | Moderate | Via QNAP updater with a modified package (version/PID/name checks) or `libjmUsbScsi` flash calls. Unmount everything on the enclosure and keep the host awake. |
 | Recovery | Uncertain | A QNAP forum report shows a failing TR-002 enumerating as generic "JMICRON JMS580" (ROM fallback?) — but the QNAP app matches on QNAP IDs, so reflashing might need JMicron's own tool. Unverified. |
 | Payoff | Low | Two HDDs behind one SATA link gain little from UAS; the USB link speed matters more. |
@@ -198,12 +198,89 @@ python3 ../jmsmart.py --dry-run          # read-only checks
 python3 ../jmsmart.py diskN --ports 0,1
 ```
 
-## 9. Sources
+## 9. Link speed and the SATA side
+
+* With a ≥10 Gb/s USB-C cable (a Thunderbolt 4 cable works) on a USB-C port, macOS reports "Up to 10 Gb/s"
+  (`system_profiler SPUSBDataType`).
+* Raw sequential reads of two HDDs (~265 MB/s each), via `dd` from `/dev/rdiskN`:
+
+  | | 5 Gb/s link | 10 Gb/s link |
+  |---|---|---|
+  | One disk | ~265 MB/s | ~265 MB/s |
+  | Both disks at once (total) | 314 MB/s | **371 MB/s** |
+
+  Two disks alone could deliver ~530 MB/s, so with 10 Gb/s the limit is no longer USB bandwidth.
+* Drive-side SATA links, from ATA IDENTIFY words 76/77 over the jmb39x protocol (`jmsmart.py` prints them): both
+  drives at **6.0 Gb/s**, NCQ supported. NCQ can't help: BOT sends one command at a time.
+* The JMS580↔JMS562 link is not visible. Neither firmware image has strings for SATA, port multiplier, FBS or link
+  speed, and the JMS580 register map isn't public. The JMB identify response has `03` at offsets 0x1F0 and 0x1F4 for
+  both ports. That might be the link generation (Gen3), but it's unconfirmed.
+* Most likely cause of the ~30% loss with both disks: BOT allows only one outstanding command for the whole enclosure
+  (macOS caps each command at 1 MiB). The JMS562 may also switch its single host link one command at a time. These two
+  can't be told apart without UAS.
+
+## 10. QNAP updater: no checksum on the JMS580 path
+
+Disassembled `QNAPRaidMgr` (macOS app, arm64 slice; C++ symbols present):
+
+* JMS580 path: `JMRaidMgrMan::firmwareUpdate(ulong, uchar*, type)` → `firmware580Update` → `_JMS580SerialFlashProgramming`
+  → `fn_DownloadFlashBin580`. Checks are only:
+  * `fn_checkLoadBinFileMatch`: chip info (CDB `E0 F4 E7`) says "580", file bytes 0x15–0x17 = "580", 0x21–0x23 = 0.
+  * After writing: read back 0x0–0x103FF and compare (skips 0x200–0x3FF).
+  **No checksum is computed or compared.** The 8-byte trailer at 0x103F8 is just written along with the code.
+* Write: file 0x0–0x103FF goes to flash 0 (`fn_WriteBuffer580`). **Only if chip-info byte 6 == 0**, the 512-byte
+  QNAP settings block (file 0x10400–0x105FF) is also written to NVRAM 0x11000 (`JM_SetNVRAM_356`) and read back.
+* `ERROR_CHECKSUM` / `ERROR_HEADER_ID` / `ERROR_CODE_BASE` belong to the other path, `firmwareUpdate(int, ulong, uchar*)`,
+  which updates the JMS562 over the RAID protocol (`QIPCRAIDHelper::opendev/readdev/writedev`).
+* The settings blocks of the TR-002 and TR-002B images differ only in the PID bytes → **no checksum in the settings block**.
+  The UAS byte (0x104E7) is in that block, outside the code area covered by the trailer.
+
+Read commands (all data-in; used by [`tools/jmflash_dump.py`](tools/jmflash_dump.py)):
+
+| What | CDB | Data |
+|---|---|---|
+| Chip info | `E0 F4 E7 00 00 00 00 00 00 00 00 00` | 16 bytes; bytes 8–11 ASCII chip ("5801"), byte 6 = flag above |
+| Flash size | `3C 03 00 000000 000004 00` (READ BUFFER, descriptor mode) | `0A` + 24-bit capacity |
+| Flash data | `3C 01 00 <offset24> <len24> 00` (READ BUFFER, vendor mode), 0x400 chunks | flash bytes |
+| NVRAM | `DF 10 <len24> 00 00 00 <addr24> FA` | e.g. 0x200 bytes at 0x11000 = settings |
+
+## 11. A real unit: flash dump, and UAS vs. the QNAP kext
+
+Dump of one TR-002 (PID 0x0012), taken read-only with `tools/jmflash_dump.py`:
+
+* Chip info `f4 e7 15 2d 05 80 01 00 35 38 30 31 ba 01 01 00` → "5801", **byte 6 = 0x01**, so **the QNAP updater does
+  not write the settings block on this unit**. Changing the UAS byte would need a direct NVRAM write.
+* Flash capacity 0x10400. The chip *runs* v186.01.01.00: chip-info bytes 12–15 = `ba 01 01 00`, which is what
+  QNAPRaidMgr's `_JMS5xxGetFWVer` displays. But the READ BUFFER **buffer 0** image has header **v186.01.00.09** and
+  different code. Hypothesis: A/B banks. The updater writes via WRITE BUFFER mode 0 with buffer IDs 6 and 14, and its
+  reader supports buffer 0 or 1 (`jmflash_dump.py --buffer 1`), so buffer 0 may be the inactive bank with the previous
+  firmware. **Confirmed:** buffer 1 is byte-identical to the package's v186.01.01.00 image over 0x0–0x103FF,
+  except 0x3FC–0x3FF (image `78 46 e5 b7`, flash zeros; inside the area the updater skips). Buffer 0 holds the previous
+  v186.01.00.09. 0x200–0x20F looks like a per-image descriptor (`5a c3 69 e1 00 00 00 00 "0003"` + the last 4 trailer
+  bytes). How the active bank is selected, and whether the boot ROM falls back to the other bank, is still unknown.
+  Dump your own unit (both buffers) before any experiment.
+* Same UAS logic as in v186.01.01.00: gate at file 0x4944, settings copy at 0x25CD, UAS descriptors at 0x20CD/0x211A,
+  force-clear path shifted by 0x108 (`0x48CB` reference at file 0x787C, `ANL A,#0xBF` at 0x78A7).
+* NVRAM 0x11000 matches the package's settings block except the serial-number string. UAS byte = 0x00.
+
+Would `jmPeripheralDevice.kext` (needed for SMART and flash access) still attach if the bridge offered UAS? **Very likely:**
+
+* Personality `jmPeripheralDeviceType00`: `IOProviderClass` = `IOSCSIPeripheralDeviceNub`, `Peripheral Device Type` = 0,
+  probe score 90000. The `Identifiers` (USB VID/PID) dictionary isn't a standard matching key, and the kext has no `probe()`.
+* The kext imports only SCSI Architecture Model classes (`IOSCSIPeripheralDeviceType00`, `IOSCSIPrimaryCommandsDevice`,
+  `IOSCSIProtocolInterface`). It has no USB or `IOUSBMassStorage` symbols, so it doesn't depend on BOT.
+* BOT today: `IOUSBMassStorageDriver` → `IOSCSILogicalUnitNub` → `jmPeripheralDeviceType00`. With UAS, Apple's
+  `IOUSBMassStorageUASDriver` (bInterfaceProtocol 98) also publishes SCSI peripheral nubs, so the same personality matches.
+  Vendor CDBs go through the generic SCSITask path.
+* Not verified on hardware.
+
+## 12. Sources
 
 * smartmontools `dev_jmb39x_raid.cpp` (7.5): https://sources.debian.org/src/smartmontools/7.5-2/dev_jmb39x_raid.cpp
 * smartctl man page (`-d jmb39x-q2` "used by QNAP TR-002"): https://man.archlinux.org/man/smartctl
 * smartmontools ticket 1674 (QNAP / JMS562): https://www.smartmontools.org/ticket/1674
 * smartmontools ticket 1314 (`jms56x`): https://www.smartmontools.org/ticket/1314
+* JMicron JMS580 product brief (UASP compliant): https://www.jmicron.com/file/download/1153/JMS580.pdf
 * JMicron JMS562 product brief: https://www.jmicron.com/file/download/1036/JMS562_Product+Brief.pdf
 * QNAP TR-002 specs: https://www.qnap.com/en/product/tr-002/specs
 * QNAP community, TR-002 seen as "JMICRON JMS580": https://community.qnap.com/t/tr-002-not-recognized-after-host-reboot/5284
