@@ -9,6 +9,7 @@ macOS**, where `smartctl` can't reach them.
 * [`jmsmart.py`](jmsmart.py): SMART reader (library + CLI), a Python port of smartmontools'
   `jmb39x-q2` protocol, with macOS transports.
 * [`tools/dis8051.py`](tools/dis8051.py): minimal 8051 disassembler used for the firmware analysis.
+* [`tools/jms580_crc.py`](tools/jms580_crc.py): verify or recompute the CRC fields of a JMS580 image.
 * [`tools/jmflash_dump.py`](tools/jmflash_dump.py): read-only dump of the JMS580's SPI flash and settings NVRAM,
   using the same commands as QNAP's updater (needs the same setup as jmsmart's `kext` transport).
 
