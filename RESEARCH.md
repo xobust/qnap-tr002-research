@@ -296,7 +296,31 @@ reset 0xA8B4 → LJMP 0xC079 → LCALL 0x8DC0 (init, straight-line):
   A code patch brings back the open risks: the trailer at 0x103F8 (its last 4 bytes are repeated in the 0x200 descriptor,
   which suggests the boot ROM checks it), and how the active bank is selected.
 
-## 13. Sources
+## 13. Who checks the trailer? Not the updater, not the JMS580 firmware
+
+* **Image layout:** header at 0x200 = `5A C3 69 E1` · `00 00 00 00` · `"0003"` · **trailer[4:8]**. QNAP's images have
+  a 32-bit value at 0x3FC (`78 46 e5 b7` / `36 c8 25 84`) that reads back as zero from the chip. Footer `"0003"` at 0x103EC,
+  trailer at 0x103F8 = A (4 bytes) + B (4 bytes).
+* **Algorithm not found.** Using all three known images (bank 0, 1.3.0, TR-002B), A, B, the full 8 bytes and the 0x3FC value don't match: sum8/16/32,
+  word sums (LE/BE), xor32, Adler-32, CRC-16 (12 polys), CRC-32 (6 polys incl. 04C11DB7/1EDC6F41, all reflect/init/xorout
+  combinations), MD5/SHA-1/SHA-256 slices, over 0–0x3F8, 0x400–0x103EC/F0/F8/FC, 0–0x200, 0x200–0x3FC and combinations.
+* **JMS580 firmware download path** (v186.01.01.00): SCSI opcode switch at 0x4DD5 → WRITE BUFFER `0x3B` → 0x9784.
+  QNAP's "6/14" are WRITE BUFFER **modes**: 0x0E = download microcode with offsets, save, defer activate; 0x0F = activate.
+  * Mode 0x0E (data at 0x93F1): offset 0 resets the page counter (0x4BE0) and runs 0xB0F6; every later chunk must arrive at
+    the expected offset (else sense 0x3D) and runs 0xAC67. The write base depends on bank flag `0x4132`: page 0x200 (+0x210) when 0,
+    page 0x000 (+0x010) otherwise. So the chip writes the **inactive** bank, probably 128 KiB apart in a 256 KiB SPI flash.
+  * Mode 0x0F (0x97AD): requires the counter to equal 0x104 (= full 0x10400 image), else sense 0x3D; then 0xC583 only
+    sets a deferred action (0x4161 = 3, 0x4163 = 2, bit 0x20.6).
+  * **No checksum is computed anywhere on this path,** and the firmware never builds or compares the header magic
+    (none of the `MOV A,#0x5A` sites is followed by C3/69/E1).
+* **Conclusion:** if anything checks the trailer, it's the **JMS580 mask-ROM boot loader**, which picks a bank at power-on
+  (the header at 0x200 with magic + trailer B is the obvious thing for it to read). We don't have that ROM.
+  A patched image would be downloaded and activated without complaint; at the next power-on the ROM either boots it,
+  rejects it (presumably falling back to the other bank, which also forces BOT), or misbehaves. That's unknown.
+* Possible next steps: (1) solve the CRC from the 3 samples with CRC RevEng (arbitrary polynomials); (2) look for a vendor command that
+  reads code space (MOVC) to dump the mask ROM; (3) collect more JMS580 images from other vendors as samples.
+
+## 14. Sources
 
 * smartmontools `dev_jmb39x_raid.cpp` (7.5): https://sources.debian.org/src/smartmontools/7.5-2/dev_jmb39x_raid.cpp
 * smartctl man page (`-d jmb39x-q2` "used by QNAP TR-002"): https://man.archlinux.org/man/smartctl
