@@ -287,12 +287,12 @@ reset 0xA8B4 → LJMP 0xC079 → LCALL 0x8DC0 (init, straight-line):
 ```
 
 * All writes to `0x44F1` in the firmware: the settings copy (0x21D4) and clears (0x75B1/0x75B4, 0x75D4, 0x75E6,
-  and 0x4A2B, an unconditional `ANL #0xBF` called from 0x0EA4 when the setup packet's bmRequestType is 0xA1, i.e. a BOT class request
-  such as Get Max LUN). **Nothing ever sets bit 6 after init**, so the descriptor builder (0x453E) never sees it.
+  and 0x4A2B, an unconditional `ANL #0xBF` in the ATAPI-detection path 0x4A27, called from 0x0EA4 when IDENTIFY PACKET
+  DEVICE (0xA1) succeeds; see the 0x20.2 section). **Nothing ever sets bit 6 after init**, so the descriptor builder (0x453E) never sees it.
 * Bank 0 (v186.01.00.09) has the same clear (`ANL A,#0xBF` at file 0x78A7).
 * So QNAP forces BOT **in code**, after loading the settings. That looks deliberate, not a default.
 * Enabling UAS would therefore need a **code patch** (e.g. file 0x79AF `54 BF` → `54 FF`; the 0xBF clear at
-  0x75E4 only runs if settings bit 4 is set), **plus** the settings byte (0x40), plus the 0x20.2 condition (not traced).
+  0x75E4 only runs if settings bit 4 is set), **plus** the settings byte (0x40), plus the 0x20.2 condition (already 0 for ATA disks, see the 0x20.2 section).
   A code patch brings back the open risks: the trailer at 0x103F8 (its last 4 bytes are repeated in the 0x200 descriptor,
   which suggests the boot ROM checks it), and how the active bank is selected.
 
@@ -343,9 +343,34 @@ copy with the 1-byte UAS patch (0x79B0 `BF`→`FF`) it updates exactly 0x20C, 0x
 the SPI flash** so the chip falls into ROM recovery mode, then uploads a stub. Not acceptable on a working unit, and unnecessary now that the CRCs are known.
 
 What remains unknown for a UAS experiment: how the boot ROM picks the bank, and whether it falls back if the new one is bad (a patched image would go to the
-inactive bank through WRITE BUFFER 0x0E/0x0F, leaving the current bank intact); the 0x20.2 condition; the NVRAM write for the settings byte.
+inactive bank through WRITE BUFFER 0x0E/0x0F, leaving the current bank intact); the NVRAM write for the settings byte.
 
-## 15. Sources
+## 15. The second UAS condition, bit `0x20.2`: "current device is ATAPI"
+
+The descriptor builder offers UAS only if `0x44F1` bit 6 = 1 **and** bit `0x20.2` = 0 (0x453E). Traced in v186.01.01.00:
+
+* **Writers of 0x20.2:** `CLR` at 0x037D and 0x5EE1 (resets); `MOV 0x20,A` at 0x8317 (restores bytes 0x20/0x21 from XDATA 0xB000
+  when it starts with "JM"; saved at 0x81BC, so state survives a warm restart). The only real decision is at **0x7654**:
+  ```
+  if XRAM[0x4593] != 0:                       ; multi-device (LUN per SATA port) mode
+      C = 0xBE9A(R7 = XRAM[0x4180])           ; per-device record at 0x4182 + n*0x36: C = 0 if byte0 bit 4 is set
+      0x20.2 = !C                             ; i.e. 0x20.2 = record[n].bit4
+  next state = 0x20.2 ? 0x0C8A : 0x4F63
+  ```
+  (0xC66B `ORL 0x20,#0x45` and 0x5C70 `INC 0x20` are data, not code.)
+* **Record bit 4** is set only at 0x4A58, inside **0x4A27**. That routine also clears the UAS bit (0x4A2B), copies identify
+  strings (from 0x3A36 and 0x3A14, the model/serial offsets of an IDENTIFY buffer at 0x3A00) into the record, and is called from
+  0x0EA4 only when the bridge's own ATA command block reports success (`0x493D & 0xE1 == 0x40`, DRDY with no BSY/DF/ERR) for
+  command **0xA1 = IDENTIFY PACKET DEVICE**. The command byte 0x4932 is otherwise loaded with 0xEF/0xEC/0x2F/0xB0
+  (SET FEATURES, IDENTIFY DEVICE, READ LOG EXT, SMART).
+* **Meaning:** 0x20.2 = "the current device is ATAPI" (optical/tape). ATAPI devices are never offered UAS. For ATA hard disks,
+  IDENTIFY PACKET DEVICE aborts, 0x4A27 never runs and **0x20.2 stays 0**. So on a TR-002 with HDDs this condition already allows
+  UAS; the only blocker is the unconditional clear at 0x75AF (§12).
+* **Correction to §12:** 0x4A27 is the ATAPI-detection path, not a BOT class-request (Get Max LUN) handler as I first guessed.
+* Related: 0x4593 is only ever written as 0 directly (0x01A9, 0x5F0F). When it's nonzero, 0x0AC9 loads the device count (0x2B) from a table at
+  0x459D. Where it's set wasn't found (probably an indirect or computed write). It doesn't matter for HDDs, since the 0xBE9A record bit stays 0 either way.
+
+## 16. Sources
 
 * smartmontools `dev_jmb39x_raid.cpp` (7.5): https://sources.debian.org/src/smartmontools/7.5-2/dev_jmb39x_raid.cpp
 * smartctl man page (`-d jmb39x-q2` "used by QNAP TR-002"): https://man.archlinux.org/man/smartctl
