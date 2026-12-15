@@ -353,6 +353,18 @@ class Session:
         return ok
 
 
+SATA_GEN = {1: "1.5 Gb/s", 2: "3.0 Gb/s", 3: "6.0 Gb/s"}
+
+
+def sata_link(idf):
+    """Decode IDENTIFY words 76 (supported SATA gens, NCQ) and 77 (current negotiated gen)."""
+    w76, w77 = struct.unpack_from("<H", idf, 152)[0], struct.unpack_from("<H", idf, 154)[0]
+    supported = [SATA_GEN[g] for g in (1, 2, 3) if w76 & (1 << g)] if w76 not in (0, 0xFFFF) else []
+    cur = (w77 >> 1) & 0x7
+    return {"supported": supported, "current": SATA_GEN.get(cur, f"unknown ({cur})"),
+            "w76": f"{w76:#06x}", "w77": f"{w77:#06x}", "ncq": bool(w76 & 0x100)}
+
+
 def ata_string(buf, word_start, word_end):
     raw = buf[word_start * 2:word_end * 2]
     return bytes(x for pair in zip(raw[1::2], raw[0::2]) for x in pair).decode("ascii", "replace").strip()
@@ -417,6 +429,7 @@ def read_smart(disk, ports=(0,), dry_run=False, transport="kext", log=None):
                     p["model"] = ata_string(idf, 27, 47)
                     p["serial"] = ata_string(idf, 10, 20)
                     p["firmware"] = ata_string(idf, 23, 27)
+                    p["sata"] = sata_link(idf)
                     vals = s.ata(port, 0xB0, features=0xD0, count=1, lba_mid=0x4F, lba_high=0xC2)
                     thr = s.ata(port, 0xB0, features=0xD1, count=1, lba_mid=0x4F, lba_high=0xC2)
                     p["attributes"] = parse_smart(vals, thr)
@@ -480,6 +493,10 @@ def print_human(res):
             print("  ", p["error"])
             continue
         print(f"  serial {p['serial']}  firmware {p['firmware']}")
+        if "sata" in p:
+            s = p["sata"]
+            print(f"  SATA link: current {s['current']}  supported {', '.join(s['supported']) or '?'}"
+                  f"  NCQ {'yes' if s['ncq'] else 'no'}  (w76={s['w76']} w77={s['w77']})")
         print(f"  {'ID':>3} {'ATTRIBUTE':<26}{'VAL':>5}{'WORST':>6}{'THR':>5}  RAW")
         for a in p["attributes"]:
             thr = "" if a["thresh"] is None else a["thresh"]
