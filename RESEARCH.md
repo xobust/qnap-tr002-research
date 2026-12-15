@@ -320,12 +320,39 @@ reset 0xA8B4 → LJMP 0xC079 → LCALL 0x8DC0 (init, straight-line):
 * Possible next steps: (1) solve the CRC from the 3 samples with CRC RevEng (arbitrary polynomials); (2) look for a vendor command that
   reads code space (MOVC) to dump the mask ROM; (3) collect more JMS580 images from other vendors as samples.
 
-## 14. Sources
+## 14. Image CRCs solved; boot ROM not readable
+
+**CRC scheme** (as documented by [atem32/JMicron-JMS580-JMB575-PH8057-Firmware](https://github.com/atem32/JMicron-JMS580-JMB575-PH8057-Firmware),
+`docs/firmware-layout.md`): reverse the bytes of each 32-bit word, `zlib.crc32`, complement, bit-reverse the 32-bit result, store big-endian.
+My earlier brute force missed it because of the word byte-swap and the final bit reversal.
+
+| Field | Range | Stored at |
+|---|---|---|
+| Header | `[0x000:0x1FC]` | 0x1FC |
+| Metadata | `[0x000:0x200] + [0x200:0x3FC]` | 0x3FC (reads back as 0 from the chip) |
+| Code = trailer A | `[0x400:0x103F8]` | 0x103F8 |
+| Full = trailer B | `[0x000:0x200] + [0x400:0x103FC]` | 0x103FC, mirrored at 0x20C |
+
+Verified on QNAP TR-002 1.3.0, TR-002B 1.3.0 and both banks read from a TR-002 (all fields match; the chip stores 0 at 0x3FC).
+`tools/jms580_crc.py IMAGE [--fix OUT]` verifies or recomputes them. Tested: `--fix` on the original image changes nothing; on a
+copy with the 1-byte UAS patch (0x79B0 `BF`→`FF`) it updates exactly 0x20C, 0x3FC, 0x103F8 and 0x103FC.
+
+**Boot ROM:** not readable through the running firmware. `0xDF` (12-byte CDB, memory type in byte 11) dispatches at 0x557B:
+`FA` flash/NVRAM read, `FB` write, `FD` XDATA read (memcpy into 0x3500), `FE` XDATA write, `FF` fixed block at XDATA 0x7058,
+`E0`–`E3` info handlers. There's no code-space (`MOVC`) read. The known ROM dump method (BertoldVdb/jms578flash `-dumprom`) **wipes
+the SPI flash** so the chip falls into ROM recovery mode, then uploads a stub. Not acceptable on a working unit, and unnecessary now that the CRCs are known.
+
+What remains unknown for a UAS experiment: how the boot ROM picks the bank, and whether it falls back if the new one is bad (a patched image would go to the
+inactive bank through WRITE BUFFER 0x0E/0x0F, leaving the current bank intact); the 0x20.2 condition; the NVRAM write for the settings byte.
+
+## 15. Sources
 
 * smartmontools `dev_jmb39x_raid.cpp` (7.5): https://sources.debian.org/src/smartmontools/7.5-2/dev_jmb39x_raid.cpp
 * smartctl man page (`-d jmb39x-q2` "used by QNAP TR-002"): https://man.archlinux.org/man/smartctl
 * smartmontools ticket 1674 (QNAP / JMS562): https://www.smartmontools.org/ticket/1674
 * smartmontools ticket 1314 (`jms56x`): https://www.smartmontools.org/ticket/1314
+* atem32, JMS580/JMB575 (PH8057) firmware research (CRC layout): https://github.com/atem32/JMicron-JMS580-JMB575-PH8057-Firmware
+* BertoldVdb, jms578flash (boot ROM dump wipes flash): https://github.com/BertoldVdb/jms578flash
 * JMicron JMS580 product brief (UASP compliant): https://www.jmicron.com/file/download/1153/JMS580.pdf
 * JMicron JMS562 product brief: https://www.jmicron.com/file/download/1036/JMS562_Product+Brief.pdf
 * QNAP TR-002 specs: https://www.qnap.com/en/product/tr-002/specs
