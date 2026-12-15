@@ -254,7 +254,11 @@ Dump of one TR-002 (PID 0x0012), taken read-only with `tools/jmflash_dump.py`:
   QNAPRaidMgr's `_JMS5xxGetFWVer` displays. But the READ BUFFER **buffer 0** image has header **v186.01.00.09** and
   different code. Hypothesis: A/B banks. The updater writes via WRITE BUFFER mode 0 with buffer IDs 6 and 14, and its
   reader supports buffer 0 or 1 (`jmflash_dump.py --buffer 1`), so buffer 0 may be the inactive bank with the previous
-  firmware. Unconfirmed. Dump your own unit (both buffers) before any experiment.
+  firmware. **Confirmed:** buffer 1 is byte-identical to the package's v186.01.01.00 image over 0x0–0x103FF,
+  except 0x3FC–0x3FF (image `78 46 e5 b7`, flash zeros; inside the area the updater skips). Buffer 0 holds the previous
+  v186.01.00.09. 0x200–0x20F looks like a per-image descriptor (`5a c3 69 e1 00 00 00 00 "0003"` + the last 4 trailer
+  bytes). How the active bank is selected, and whether the boot ROM falls back to the other bank, is still unknown.
+  Dump your own unit (both buffers) before any experiment.
 * Same UAS logic as in v186.01.01.00: gate at file 0x4944, settings copy at 0x25CD, UAS descriptors at 0x20CD/0x211A,
   force-clear path shifted by 0x108 (`0x48CB` reference at file 0x787C, `ANL A,#0xBF` at 0x78A7).
 * NVRAM 0x11000 matches the package's settings block except the serial-number string. UAS byte = 0x00.
